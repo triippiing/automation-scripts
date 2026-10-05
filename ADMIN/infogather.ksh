@@ -33,6 +33,17 @@ run_cmd() {
     echo "" >> "${LOGFILE}"
 }
 
+# Pull a value out of the cached lscfg VPD in ${VPD} (dot-padded "Key.....Value")
+vpd_field() {
+    print -r -- "${VPD}" | awk -v k="$1" 'index($0, k) {
+        sub(/^.*\.\.+/, ""); sub(/[ \t]+$/, ""); print; exit }'
+}
+
+# Write "  Label : value" to the log only when the value is non-empty
+put() {
+    [[ -n "$2" ]] && printf "  %-14s: %s\n" "$1" "$2" >> "${LOGFILE}"
+}
+
 # -----------------------------------------------------------------------------
 # Header
 # -----------------------------------------------------------------------------
@@ -136,28 +147,55 @@ echo "" >> "${LOGFILE}"
 divider
 
 # -----------------------------------------------------------------------------
-# Section 7: Adapters and MAC/WWN Addresses
+# Section 7: Adapters - MAC / WWN / Feature Code / Model / Firmware
 # -----------------------------------------------------------------------------
-section "ADAPTERS (lsdev -Cc adapter) WITH MAC / WWN DETAIL"
+section "ADAPTERS (lsdev -Cc adapter) WITH MAC / WWN / FC / MODEL / FIRMWARE"
 
-lsdev -Cc adapter 2>/dev/null | while read dev status loc desc; do
-    echo "[ ${dev} ] - ${status} | ${loc} | ${desc}" >> "${LOGFILE}"
+# -F with a delimiter keeps fields aligned when physloc is blank (virtual devs)
+lsdev -Cc adapter -F 'name|status|physloc|description' 2>/dev/null | \
+while IFS='|' read dev status loc desc; do
+    echo "[ ${dev} ] - ${status} | ${loc:-no physloc} | ${desc}" >> "${LOGFILE}"
 
+    # One lscfg call per adapter, parsed multiple times by vpd_field
+    VPD=$(lscfg -vpl "${dev}" 2>/dev/null)
+
+    # --- Addresses -----------------------------------------------------------
     case "${dev}" in
-        en*|et*)
-            # Ethernet - grab MAC via lscfg
-            mac=$(lscfg -vpl "${dev}" 2>/dev/null | awk '/Network Address/{print $NF}')
-            [[ -n "${mac}" ]] && echo "  MAC Address   : ${mac}" >> "${LOGFILE}"
+        ent*)
+            # Ethernet - MAC from VPD
+            put "MAC Address" "$(vpd_field 'Network Address')"
             ;;
         fcs*)
-            # Fibre Channel - grab WWPN and WWNN via lscfg
-            wwpn=$(lscfg -vpl "${dev}" 2>/dev/null | awk '/Network Address/{print $NF}' | head -1)
-            [[ -z "${wwpn}" ]] && wwpn=$(lscfg -vpl "${dev}" 2>/dev/null | awk '/World Wide Port Name/{print $NF}')
-            wwnn=$(lscfg -vpl "${dev}" 2>/dev/null | awk '/World Wide Node Name/{print $NF}')
-            [[ -n "${wwpn}" ]] && echo "  WWPN          : ${wwpn}" >> "${LOGFILE}"
-            [[ -n "${wwnn}" ]] && echo "  WWNN          : ${wwnn}" >> "${LOGFILE}"
+            # Fibre Channel - WWPN from VPD; Z8 carries the WWNN on Emulex-based
+            # HBAs (blank on some other families)
+            put "WWPN" "$(vpd_field 'Network Address')"
+            put "WWNN" "$(vpd_field '(Z8)')"
             ;;
     esac
+
+    # --- Identity: feature code / CCIN / model / part numbers -----------------
+    put "Feature Code"  "$(vpd_field 'Feature Code/Marketing ID')"
+    put "CCIN"          "$(vpd_field 'Customer Card ID Number')"
+    put "Model"         "$(print -r -- "${VPD}" | awk -F': *' '/^ *Model:/ {print $2; exit}')"
+    put "Part Number"   "$(vpd_field 'Part Number')"
+    put "FRU Number"    "$(vpd_field 'FRU Number')"
+    put "Serial Number" "$(vpd_field 'Serial Number')"
+    put "EC Level"      "$(vpd_field 'EC Level')"
+
+    # --- Firmware / microcode -------------------------------------------------
+    # lsmcode reports the running level where the device supports it (needs root)
+    put "Microcode"     "$(lsmcode -cd "${dev}" 2>/dev/null | \
+                           awk '/microcode level/ { sub(/\.$/, "", $NF); print $NF; exit }')"
+    # VPD copies - which field is populated depends on adapter family
+    put "ROM Level"     "$(vpd_field 'ROM Level')"
+    put "ROS Level/ID"  "$(vpd_field 'ROS Level and ID')"
+    case "${dev}" in
+        fcs*)
+            put "FW (VPD Z9)" "$(vpd_field '(Z9)')"
+            put "FW (VPD ZA)" "$(vpd_field '(ZA)')"
+            ;;
+    esac
+
     echo "" >> "${LOGFILE}"
 done
 divider
